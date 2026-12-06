@@ -12,7 +12,6 @@ use base64::{decode, encode};
 use hex::encode as encode_hex;
 use libc::{raise, SIGSEGV};
 use parking_lot::Mutex;
-use rand_core::OsRng;
 use tracing;
 use tracing_subscriber::fmt;
 
@@ -99,7 +98,7 @@ pub struct x25519_key {
 #[no_mangle]
 pub extern "C" fn x25519_secret_key() -> x25519_key {
     x25519_key {
-        key: StaticSecret::random_from_rng(OsRng).to_bytes(),
+        key: StaticSecret::random().to_bytes(),
     }
 }
 
