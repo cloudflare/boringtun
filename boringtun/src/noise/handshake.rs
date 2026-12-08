@@ -252,7 +252,10 @@ impl std::fmt::Debug for NoiseParams {
             .field("peer_static_public", &self.peer_static_public)
             .field("static_shared", &"<redacted>")
             .field("sending_mac1_key", &self.sending_mac1_key)
-            .field("preshared_key", &self.preshared_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -263,6 +266,9 @@ struct HandshakeInitSentState {
     chaining_key: [u8; KEY_LEN],
     ephemeral_private: x25519::ReusableSecret,
     time_sent: Instant,
+    /// The preshared key this initiation was sent with. The response to it must be
+    /// processed with the same key, even if the key was replaced in the meantime.
+    preshared_key: Option<[u8; KEY_LEN]>,
 }
 
 impl std::fmt::Debug for HandshakeInitSentState {
@@ -308,6 +314,15 @@ pub struct Handshake {
     // TODO: make TimeStamper a singleton
     stamper: TimeStamper,
     pub(super) last_rtt: Option<u32>,
+}
+
+impl std::fmt::Debug for Handshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handshake")
+            .field("params", &self.params)
+            .field("in_progress", &self.is_in_progress())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Default)]
@@ -405,6 +420,23 @@ impl NoiseParams {
 
         self.static_shared = self.static_private.diffie_hellman(&self.peer_static_public);
     }
+
+    /// Replace the preshared key used by subsequent handshakes. The old key is wiped.
+    fn set_preshared_key(&mut self, preshared_key: Option<[u8; KEY_LEN]>) {
+        if let Some(old) = self.preshared_key.as_mut() {
+            wipe_key(old);
+        }
+        self.preshared_key = preshared_key;
+    }
+}
+
+/// Overwrite a key with zeros in a way the compiler will not elide.
+fn wipe_key(key: &mut [u8; KEY_LEN]) {
+    for b in key.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference to a u8.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 impl Handshake {
@@ -476,6 +508,12 @@ impl Handshake {
         public_key: x25519::PublicKey,
     ) {
         self.params.set_static_private(private_key, public_key)
+    }
+
+    /// Replace the preshared key used by subsequent handshakes. A handshake initiation that
+    /// is already in flight completes with the key it was sent with.
+    pub(crate) fn set_preshared_key(&mut self, preshared_key: Option<[u8; KEY_LEN]>) {
+        self.params.set_preshared_key(preshared_key)
     }
 
     pub(super) fn receive_handshake_initialization<'a>(
@@ -603,10 +641,8 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = b2s_hmac(
-            &chaining_key,
-            &self.params.preshared_key.unwrap_or([0u8; 32])[..],
-        );
+        // The key the initiation was sent with, not the current one (see set_preshared_key).
+        let temp = b2s_hmac(&chaining_key, &state.preshared_key.unwrap_or([0u8; 32])[..]);
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
@@ -780,6 +816,7 @@ impl Handshake {
                 hash,
                 ephemeral_private,
                 time_sent: time_now,
+                preshared_key: self.params.preshared_key,
             }),
         );
 
@@ -920,6 +957,42 @@ mod tests {
 
         assert_eq!(buffer[..plaintext.len()], EXPECTED_CIPHERTEXT);
         assert_eq!(buffer[plaintext.len()..], EXPECTED_TAG);
+    }
+
+    #[test]
+    fn noise_params_debug_redacts_the_preshared_key() {
+        let secret = x25519::StaticSecret::random_from_rng(OsRng);
+        let public = x25519::PublicKey::from(&secret);
+        let peer = x25519::PublicKey::from(&x25519::StaticSecret::random_from_rng(OsRng));
+        let psk = [0xA7u8; KEY_LEN];
+        let mut params = NoiseParams::new(secret, public, peer, Some(psk));
+        for s in [format!("{:?}", params), format!("{:#?}", params)] {
+            let compact: String = s.split_whitespace().collect();
+            assert!(
+                !compact.to_lowercase().contains("a7a7a7a7a7a7a7a7"),
+                "{}",
+                s
+            );
+            assert!(
+                !compact.contains("167,167,167,167,167,167,167,167"),
+                "{}",
+                s
+            );
+            assert!(
+                compact.contains("preshared_key:Some(\"<redacted>\""),
+                "{}",
+                s
+            );
+        }
+        params.set_preshared_key(None);
+        assert!(format!("{:?}", params).contains("preshared_key: None"));
+    }
+
+    #[test]
+    fn wipe_key_zeroes_the_key() {
+        let mut key = [0xA7u8; KEY_LEN];
+        wipe_key(&mut key);
+        assert_eq!(key, [0u8; KEY_LEN]);
     }
 
     #[test]
