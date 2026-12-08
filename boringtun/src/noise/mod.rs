@@ -73,6 +73,18 @@ pub struct Tunn {
     rate_limiter: Arc<RateLimiter>,
 }
 
+impl std::fmt::Debug for Tunn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tunn")
+            .field("handshake", &self.handshake)
+            .field("sessions", &self.sessions)
+            .field("current", &self.current)
+            .field("tx_bytes", &self.tx_bytes)
+            .field("rx_bytes", &self.rx_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 type MessageType = u32;
 const HANDSHAKE_INIT: MessageType = 1;
 const HANDSHAKE_RESP: MessageType = 2;
@@ -239,6 +251,17 @@ impl Tunn {
         for s in &mut self.sessions {
             *s = None;
         }
+    }
+
+    /// Replace the preshared key used by subsequent handshakes.
+    ///
+    /// Unlike [`Tunn::set_static_private`], existing sessions and timers are kept: traffic
+    /// keeps flowing on the current session, and only the next handshake (initiated or
+    /// received after this call) uses the new key. A handshake initiation that is already
+    /// in flight completes with the key it was sent with. `None` clears the key. The
+    /// replaced key is wiped from memory.
+    pub fn set_preshared_key(&mut self, preshared_key: Option<[u8; 32]>) {
+        self.handshake.set_preshared_key(preshared_key);
     }
 
     /// Encapsulate a single packet from the tunnel interface.
@@ -790,5 +813,192 @@ mod tests {
             unreachable!();
         };
         assert_eq!(sent_packet_buf, recv_packet_buf);
+    }
+
+    const PSK: [u8; 32] = [0xA7; 32];
+    const OTHER_PSK: [u8; 32] = [0x5C; 32];
+
+    /// Two tunnels that know each other, the PSK given to each side at creation.
+    fn create_two_tuns_with_psk(mine: Option<[u8; 32]>, theirs: Option<[u8; 32]>) -> (Tunn, Tunn) {
+        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
+        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
+        let my_tun = Tunn::new(
+            my_secret_key,
+            their_public_key,
+            mine,
+            None,
+            OsRng.next_u32(),
+            None,
+        );
+        let their_tun = Tunn::new(
+            their_secret_key,
+            my_public_key,
+            theirs,
+            None,
+            OsRng.next_u32(),
+            None,
+        );
+        (my_tun, their_tun)
+    }
+
+    /// Handshake timestamps must strictly increase; with mocked time nothing advances on its own.
+    fn advance_clock() {
+        #[cfg(feature = "mock-instant")]
+        mock_instant::MockClock::advance(Duration::from_millis(10));
+    }
+
+    /// Force a fresh handshake initiation regardless of the handshake state.
+    fn force_handshake_init(tun: &mut Tunn) -> Vec<u8> {
+        advance_clock();
+        let mut dst = vec![0u8; 2048];
+        match tun.format_handshake_initiation(&mut dst, true) {
+            TunnResult::WriteToNetwork(sent) => sent.to_vec(),
+            other => panic!("expected a handshake initiation, got {:?}", other),
+        }
+    }
+
+    /// Run a full handshake initiated by `initiator`; Ok when the initiator accepted the response.
+    fn try_handshake(initiator: &mut Tunn, responder: &mut Tunn) -> Result<(), WireGuardError> {
+        let init = force_handshake_init(initiator);
+        let resp = create_handshake_response(responder, &init);
+        let mut dst = vec![0u8; 2048];
+        match initiator.decapsulate(None, &resp, &mut dst) {
+            TunnResult::WriteToNetwork(keepalive) => {
+                let keepalive = keepalive.to_vec();
+                parse_keepalive(responder, &keepalive);
+                Ok(())
+            }
+            TunnResult::Err(e) => Err(e),
+            other => panic!("unexpected handshake result {:?}", other),
+        }
+    }
+
+    /// One IP packet from `from` to `to` over the current session; true if it arrived intact.
+    fn carries_packet(from: &mut Tunn, to: &mut Tunn) -> bool {
+        let sent = create_ipv4_udp_packet();
+        let mut from_dst = [0u8; 1024];
+        let mut to_dst = [0u8; 1024];
+        let data = match from.encapsulate(&sent, &mut from_dst) {
+            TunnResult::WriteToNetwork(data) => data,
+            _ => return false,
+        };
+        match to.decapsulate(None, data, &mut to_dst) {
+            TunnResult::WriteToTunnelV4(recv, _) => recv == &sent[..],
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn set_preshared_key_keeps_the_current_session() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+
+        my_tun.set_preshared_key(Some(PSK));
+        their_tun.set_preshared_key(Some(PSK));
+
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+        // Timers were not reset: the established session is still considered fresh.
+        assert!(matches!(my_tun.update_timers(&mut []), TunnResult::Done));
+        assert!(matches!(their_tun.update_timers(&mut []), TunnResult::Done));
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+    }
+
+    #[test]
+    fn next_handshake_uses_the_new_preshared_key() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        my_tun.set_preshared_key(Some(PSK));
+        their_tun.set_preshared_key(Some(PSK));
+
+        // Either side may start the next handshake.
+        try_handshake(&mut my_tun, &mut their_tun).expect("handshake with matching PSK");
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+        try_handshake(&mut their_tun, &mut my_tun).expect("handshake with matching PSK");
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+    }
+
+    #[test]
+    fn next_handshake_fails_against_a_peer_without_the_preshared_key() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        my_tun.set_preshared_key(Some(PSK));
+        assert!(matches!(
+            try_handshake(&mut my_tun, &mut their_tun),
+            Err(WireGuardError::InvalidAeadTag)
+        ));
+        assert!(matches!(
+            try_handshake(&mut their_tun, &mut my_tun),
+            Err(WireGuardError::InvalidAeadTag)
+        ));
+
+        // Different keys on both sides fail the same way.
+        their_tun.set_preshared_key(Some(OTHER_PSK));
+        assert!(matches!(
+            try_handshake(&mut my_tun, &mut their_tun),
+            Err(WireGuardError::InvalidAeadTag)
+        ));
+    }
+
+    #[test]
+    fn clearing_the_preshared_key_restores_handshakes_with_a_peer_without_one() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_with_psk(Some(PSK), None);
+        assert!(try_handshake(&mut my_tun, &mut their_tun).is_err());
+
+        my_tun.set_preshared_key(None);
+        try_handshake(&mut my_tun, &mut their_tun).expect("handshake after clearing the PSK");
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+    }
+
+    #[test]
+    fn preshared_key_given_to_new_still_works() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_with_psk(Some(PSK), Some(PSK));
+        try_handshake(&mut my_tun, &mut their_tun).expect("handshake with matching PSK");
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+    }
+
+    #[test]
+    fn initiation_in_flight_completes_with_the_preshared_key_it_was_sent_with() {
+        // Neither side holds a PSK when the initiation leaves.
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let init = force_handshake_init(&mut my_tun);
+        // The key changes while the initiation is in flight; the peer answers without one.
+        my_tun.set_preshared_key(Some(PSK));
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+
+        // The handshake after that uses the new key.
+        assert!(try_handshake(&mut my_tun, &mut their_tun).is_err());
+        their_tun.set_preshared_key(Some(PSK));
+        try_handshake(&mut my_tun, &mut their_tun).expect("handshake with matching PSK");
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_preshared_key() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_with_psk(Some(PSK), Some(PSK));
+        // In flight, so the init state holding a PSK snapshot exists too.
+        let _init = force_handshake_init(&mut my_tun);
+        their_tun.set_preshared_key(Some(OTHER_PSK));
+
+        // Any 8 consecutive key bytes, in hex or decimal-array form, whitespace ignored.
+        let leaks = |psk: &[u8; 32], s: &str| {
+            let compact: String = s.split_whitespace().collect::<String>().to_lowercase();
+            let hex: String = psk[..8].iter().map(|b| format!("{:02x}", b)).collect();
+            let dec: Vec<String> = psk[..8].iter().map(|b| b.to_string()).collect();
+            compact.contains(&hex) || compact.contains(&dec.join(","))
+        };
+        for (tun, psk) in [(&my_tun, &PSK), (&their_tun, &OTHER_PSK)] {
+            let plain = format!("{:?}", tun);
+            let pretty = format!("{:#?}", tun);
+            for s in [&plain, &pretty] {
+                assert!(!leaks(psk, s), "PSK leaked through Debug: {}", s);
+                assert!(s.contains("<redacted>"), "PSK field not redacted: {}", s);
+            }
+        }
     }
 }
