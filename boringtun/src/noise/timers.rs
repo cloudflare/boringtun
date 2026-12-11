@@ -41,8 +41,6 @@ pub enum TimerName {
     TimeLastDataPacketSent,
     /// Time we last received a cookie
     TimeCookieReceived,
-    /// Time we last sent persistent keepalive
-    TimePersistentKeepalive,
     Top,
 }
 
@@ -61,6 +59,7 @@ pub struct Timers {
     /// Did we send data without hearing back?
     want_handshake: bool,
     persistent_keepalive: usize,
+    last_persistent_keepalive: Option<Duration>,
     /// Should this timer call reset rr function (if not a shared rr instance)
     pub(super) should_reset_rr: bool,
 }
@@ -75,6 +74,7 @@ impl Timers {
             want_keepalive: Default::default(),
             want_handshake: Default::default(),
             persistent_keepalive: usize::from(persistent_keepalive.unwrap_or(0)),
+            last_persistent_keepalive: None,
             should_reset_rr: reset_rr,
         }
     }
@@ -92,6 +92,7 @@ impl Timers {
         }
         self.want_handshake = false;
         self.want_keepalive = false;
+        self.last_persistent_keepalive = Some(now);
     }
 }
 
@@ -289,11 +290,12 @@ impl Tunn {
 
                     // Persistent KEEPALIVE
                     if persistent_keepalive > 0
-                        && (now - self.timers[TimePersistentKeepalive]
-                            >= Duration::from_secs(persistent_keepalive as _))
+                        && self.timers.last_persistent_keepalive.is_none_or(|last| {
+                            now - last >= Duration::from_secs(persistent_keepalive as _)
+                        })
                     {
                         tracing::debug!("KEEPALIVE(PERSISTENT_KEEPALIVE)");
-                        self.timer_tick(TimePersistentKeepalive);
+                        self.timers.last_persistent_keepalive = Some(now);
                         keepalive_required = true;
                     }
                 }
