@@ -731,6 +731,42 @@ mod tests {
 
     #[test]
     #[cfg(feature = "mock-instant")]
+    fn persistent_keepalive_starts_immediately() {
+        let my_secret_key = x25519::StaticSecret::random_from_rng(OsRng);
+        let my_public_key = x25519::PublicKey::from(&my_secret_key);
+        let their_secret_key = x25519::StaticSecret::random_from_rng(OsRng);
+        let their_public_key = x25519::PublicKey::from(&their_secret_key);
+        let mut my_tun = Tunn::new(my_secret_key, their_public_key, None, Some(25), 1, None);
+        let mut their_tun = Tunn::new(their_secret_key, my_public_key, None, None, 2, None);
+        let mut dst = [0; 148];
+
+        let TunnResult::WriteToNetwork(init) = my_tun.update_timers(&mut dst) else {
+            panic!("expected the first timer update to initiate a handshake");
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(init),
+            Ok(Packet::HandshakeInit(_))
+        ));
+        let response = create_handshake_response(&mut their_tun, init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &response);
+        parse_keepalive(&mut their_tun, &keepalive);
+
+        mock_instant::MockClock::advance(Duration::from_secs(24));
+        assert!(matches!(my_tun.update_timers(&mut dst), TunnResult::Done));
+
+        mock_instant::MockClock::advance(Duration::from_secs(1));
+        let TunnResult::WriteToNetwork(keepalive) = my_tun.update_timers(&mut dst) else {
+            panic!("expected a keepalive after the configured interval");
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(keepalive),
+            Ok(Packet::PacketData(_))
+        ));
+        parse_keepalive(&mut their_tun, keepalive);
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
     fn new_handshake_after_two_mins() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
         let mut my_dst = [0u8; 1024];
