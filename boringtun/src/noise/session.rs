@@ -3,21 +3,29 @@
 
 use super::PacketData;
 use crate::noise::errors::WireGuardError;
-use parking_lot::Mutex;
+use aead::array::Array;
+use aead::{AeadInOut, KeyInit};
+use chacha20poly1305::ChaCha20Poly1305;
+use core::convert::TryInto;
+use lock_api::Mutex;
+#[cfg(feature = "std")]
+use parking_lot::RawMutex;
 use portable_atomic::{AtomicU64, Ordering};
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+
+#[cfg(not(feature = "std"))]
+type RawMutex = spin::Mutex<()>;
 
 pub struct Session {
     pub(crate) receiving_index: u32,
     sending_index: u32,
-    receiver: LessSafeKey,
-    sender: LessSafeKey,
+    receiver: ChaCha20Poly1305,
+    sender: ChaCha20Poly1305,
     sending_key_counter: AtomicU64,
-    receiving_key_counter: Mutex<ReceivingKeyCounterValidator>,
+    receiving_key_counter: Mutex<RawMutex, ReceivingKeyCounterValidator>,
 }
 
-impl std::fmt::Debug for Session {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl core::fmt::Debug for Session {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         write!(
             f,
             "Session: {}<- ->{}",
@@ -161,10 +169,8 @@ impl Session {
         Session {
             receiving_index: local_index,
             sending_index: peer_index,
-            receiver: LessSafeKey::new(
-                UnboundKey::new(&CHACHA20_POLY1305, &receiving_key).unwrap(),
-            ),
-            sender: LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &sending_key).unwrap()),
+            receiver: ChaCha20Poly1305::new_from_slice(&receiving_key).unwrap(),
+            sender: ChaCha20Poly1305::new_from_slice(&sending_key).unwrap(),
             sending_key_counter: AtomicU64::new(0),
             receiving_key_counter: Mutex::new(Default::default()),
         }
@@ -198,7 +204,7 @@ impl Session {
             panic!("The destination buffer is too small");
         }
 
-        let sending_key_counter = self.sending_key_counter.fetch_add(1, Ordering::Relaxed) as u64;
+        let sending_key_counter = self.sending_key_counter.fetch_add(1, Ordering::Relaxed);
 
         let (message_type, rest) = dst.split_at_mut(4);
         let (receiver_index, rest) = rest.split_at_mut(4);
@@ -214,11 +220,7 @@ impl Session {
             nonce[4..12].copy_from_slice(&sending_key_counter.to_le_bytes());
             data[..src.len()].copy_from_slice(src);
             self.sender
-                .seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(&[]),
-                    &mut data[..src.len()],
-                )
+                .encrypt_inout_detached(&Array::from(nonce), &[], (&mut data[..src.len()]).into())
                 .map(|tag| {
                     data[src.len()..src.len() + AEAD_SIZE].copy_from_slice(tag.as_ref());
                     src.len() + AEAD_SIZE
@@ -253,13 +255,13 @@ impl Session {
             let mut nonce = [0u8; 12];
             nonce[4..12].copy_from_slice(&packet.counter.to_le_bytes());
             dst[..ct_len].copy_from_slice(packet.encrypted_encapsulated_packet);
+            let pt_len = ct_len - AEAD_SIZE;
+            let tag_bytes: [u8; AEAD_SIZE] = dst[pt_len..ct_len].try_into().unwrap();
+            let tag = Array::from(tag_bytes);
             self.receiver
-                .open_in_place(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(&[]),
-                    &mut dst[..ct_len],
-                )
-                .map_err(|_| WireGuardError::InvalidAeadTag)?
+                .decrypt_inout_detached(&Array::from(nonce), &[], (&mut dst[..pt_len]).into(), &tag)
+                .map_err(|_| WireGuardError::InvalidAeadTag)?;
+            &mut dst[..pt_len]
         };
 
         // After decryption is done, check counter again, and mark as received
