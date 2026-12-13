@@ -38,7 +38,7 @@ tracing = { version = "0.1.40", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["fmt"], optional = true }
 ip_network = { version = "0.4.1", default-features = false }
 ip_network_table = { version = "0.2.0", default-features = false }
-x25519-dalek = { version = "3.0.0", features = [
+x25519-dalek = { version = "3.0.0", default-features = false, features = [
   "getrandom",
   "reusable_secrets",
   "static_secrets",
