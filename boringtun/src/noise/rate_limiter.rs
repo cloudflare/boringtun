@@ -15,7 +15,7 @@ use lock_api::Mutex;
 #[cfg(feature = "std")]
 use parking_lot::RawMutex;
 use rand::{rngs::SysRng, TryRng};
-use ring::constant_time::verify_slices_are_equal;
+use subtle::ConstantTimeEq;
 
 #[cfg(not(feature = "std"))]
 type RawMutex = spin::Mutex<()>;
@@ -170,8 +170,9 @@ impl RateLimiter {
             let (mac1, mac2) = macs.split_at(16);
 
             let computed_mac1 = b2s_keyed_mac_16(&self.mac1_key, msg);
-            verify_slices_are_equal(&computed_mac1[..16], mac1)
-                .map_err(|_| TunnResult::Err(WireGuardError::InvalidMac))?;
+            if !bool::from(computed_mac1[..16].ct_eq(mac1)) {
+                return Err(TunnResult::Err(WireGuardError::InvalidMac));
+            }
 
             if self.is_under_load() {
                 let addr = match src_addr {
@@ -183,7 +184,7 @@ impl RateLimiter {
                 let cookie = self.current_cookie(addr);
                 let computed_mac2 = b2s_keyed_mac_16_2(&cookie, msg, mac1);
 
-                if verify_slices_are_equal(&computed_mac2[..16], mac2).is_err() {
+                if !bool::from(computed_mac2[..16].ct_eq(mac2)) {
                     let cookie_packet = self
                         .format_cookie_reply(sender_idx, cookie, mac1, dst)
                         .map_err(TunnResult::Err)?;

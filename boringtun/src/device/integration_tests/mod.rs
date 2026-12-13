@@ -10,7 +10,7 @@ mod tests {
     use base64::prelude::BASE64_STANDARD;
     use base64::Engine;
     use hex::encode;
-    use ring::rand::{SecureRandom, SystemRandom};
+    use rand::{rngs::SysRng, TryRng};
     use std::fmt::Write as _;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -465,7 +465,7 @@ mod tests {
     fn temp_path() -> String {
         let mut path = String::from("/tmp/");
         let mut buf = [0u8; 32];
-        SystemRandom::new().fill(&mut buf[..]).unwrap();
+        SysRng.try_fill_bytes(&mut buf[..]).unwrap();
         path.push_str(&encode(buf));
         path
     }

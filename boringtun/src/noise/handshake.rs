@@ -11,9 +11,9 @@ use aead::AeadInOut;
 use blake2::digest::consts::{U16, U24};
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
-use chacha20poly1305::XChaCha20Poly1305;
+use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use core::convert::{TryFrom, TryInto};
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use subtle::ConstantTimeEq;
 
 pub(crate) const LABEL_MAC1: &[u8; 8] = b"mac1----";
 pub(crate) const LABEL_COOKIE: &[u8; 8] = b"cookie--";
@@ -99,15 +99,15 @@ fn aead_chacha20_seal_inner(
     data: &[u8],
     aad: &[u8],
 ) {
-    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, key).unwrap());
+    let cipher = ChaCha20Poly1305::new_from_slice(key).unwrap();
 
     ciphertext[..data.len()].copy_from_slice(data);
 
-    let tag = key
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad),
-            &mut ciphertext[..data.len()],
+    let tag = cipher
+        .encrypt_inout_detached(
+            &Array::from(nonce),
+            aad,
+            (&mut ciphertext[..data.len()]).into(),
         )
         .unwrap();
 
@@ -127,13 +127,12 @@ fn aead_chacha20_open(
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
 
     aead_chacha20_open_inner(buffer, key, nonce, data, aad)
-        .map_err(|_| WireGuardError::InvalidAeadTag)?;
-    Ok(())
 }
 
 /// `aead_chacha20_open_inner` is only ever called during the handshake, on messages no larger
 /// than a single encrypted static public key (`KEY_LEN` bytes) plus the AEAD tag.
-const MAX_AEAD_OPEN_DATA_LEN: usize = KEY_LEN + 16;
+const AEAD_TAG_LEN: usize = 16;
+const MAX_AEAD_OPEN_PT_LEN: usize = KEY_LEN;
 
 #[inline]
 fn aead_chacha20_open_inner(
@@ -142,20 +141,22 @@ fn aead_chacha20_open_inner(
     nonce: [u8; 12],
     data: &[u8],
     aad: &[u8],
-) -> Result<(), ring::error::Unspecified> {
-    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, key)?);
+) -> Result<(), WireGuardError> {
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(key).map_err(|_| WireGuardError::InvalidAeadTag)?;
 
-    let mut inner_buffer = [0u8; MAX_AEAD_OPEN_DATA_LEN];
-    let inner_buffer = &mut inner_buffer[..data.len()];
-    inner_buffer.copy_from_slice(data);
+    let pt_len = data.len() - AEAD_TAG_LEN;
+    let mut inner_buffer = [0u8; MAX_AEAD_OPEN_PT_LEN];
+    let inner_buffer = &mut inner_buffer[..pt_len];
+    inner_buffer.copy_from_slice(&data[..pt_len]);
+    let tag_bytes: [u8; AEAD_TAG_LEN] = data[pt_len..].try_into().unwrap();
+    let tag = Array::from(tag_bytes);
 
-    let plaintext = key.open_in_place(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::from(aad),
-        inner_buffer,
-    )?;
+    cipher
+        .decrypt_inout_detached(&Array::from(nonce), aad, inner_buffer.into(), &tag)
+        .map_err(|_| WireGuardError::InvalidAeadTag)?;
 
-    buffer.copy_from_slice(plaintext);
+    buffer.copy_from_slice(inner_buffer);
 
     Ok(())
 }
@@ -522,11 +523,14 @@ impl Handshake {
             &hash,
         )?;
 
-        ring::constant_time::verify_slices_are_equal(
-            self.params.peer_static_public.as_bytes(),
-            &peer_static_public_decrypted,
-        )
-        .map_err(|_| WireGuardError::WrongKey)?;
+        if !bool::from(
+            self.params
+                .peer_static_public
+                .as_bytes()
+                .ct_eq(&peer_static_public_decrypted),
+        ) {
+            return Err(WireGuardError::WrongKey);
+        }
 
         // initiator.hash = HASH(initiator.hash || msg.encrypted_static)
         hash = b2s_hash(&hash, packet.encrypted_static);
