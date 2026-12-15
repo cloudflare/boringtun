@@ -13,6 +13,10 @@ mod unix;
 #[cfg(unix)]
 use unix as inner;
 
+// Hermit exposes its monotonic clock through the standard library.
+#[cfg(target_os = "hermit")]
+use std::time as inner;
+
 /// A measurement of a monotonically nondecreasing clock.
 /// Opaque and useful only with [`Duration`].
 ///
