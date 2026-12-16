@@ -473,6 +473,67 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn test_peer_before_private_key_returns_error() {
+        let wg = WGHandle::init("192.0.2.0".parse().unwrap(), "::2".parse().unwrap());
+        let peer_key = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+        let peer = format!("public_key={}", encode(peer_key.as_bytes()));
+
+        assert_eq!(wg.wg_set(&format!("{}\nremove=true", peer)), "errno=0\n\n");
+        assert_eq!(wg.wg_set(&peer), format!("errno={}\n\n", libc::EINVAL));
+        assert_eq!(
+            wg.wg_set(&format!("{}\n{}", peer, peer)),
+            format!("errno={}\n\n", libc::EINVAL)
+        );
+        assert!(wg.wg_get().ends_with("errno=0\n\n"));
+        assert_eq!(
+            wg.wg_set_key(StaticSecret::random_from_rng(OsRng)),
+            "errno=0\n\n"
+        );
+        assert_eq!(wg.wg_set(&peer), "errno=0\n\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn test_peer_error_consumes_request_on_api_fd() {
+        use std::os::unix::io::IntoRawFd;
+        use std::time::Duration;
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let _wg = WGHandle::init_with_config(
+            "192.0.2.0".parse().unwrap(),
+            "::2".parse().unwrap(),
+            DeviceConfig { uapi_fd: server.into_raw_fd(), ..DeviceConfig::default() },
+        );
+        let peer_key = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+        let peer = format!("public_key={}", encode(peer_key.as_bytes()));
+        let mut response = BufReader::new(client.try_clone().unwrap());
+        write!(client, "set=1\n{}\n{}\n", peer, peer).unwrap();
+        let mut line = String::new();
+        let error = response.read_line(&mut line).unwrap_err();
+        assert!(matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+
+        write!(client, "endpoint=127.0.0.1:1234\n\n").unwrap();
+        response.read_line(&mut line).unwrap();
+        assert_eq!(line, format!("errno={}\n", libc::EINVAL));
+        line.clear();
+        response.read_line(&mut line).unwrap();
+        assert_eq!(line, "\n");
+        write!(client, "get=1\n\n").unwrap();
+        loop {
+            line.clear();
+            response.read_line(&mut line).unwrap();
+            if line.starts_with("errno=") {
+                assert_eq!(line, "errno=0\n");
+                break;
+            }
+            assert!(!line.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore]
     /// Test if wireguard starts and creates a unix socket that we can use to set settings
     fn test_wireguard_set() {
         let port = next_port();

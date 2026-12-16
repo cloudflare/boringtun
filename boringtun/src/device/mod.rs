@@ -309,10 +309,11 @@ impl Device {
         allowed_ips: &[AllowedIP],
         keepalive: Option<u16>,
         preshared_key: Option<[u8; 32]>,
-    ) {
+    ) -> Result<(), ()> {
         if remove {
             // Completely remove a peer
-            return self.remove_peer(&pub_key);
+            self.remove_peer(&pub_key);
+            return Ok(());
         }
 
         // Update an existing peer
@@ -321,14 +322,15 @@ impl Device {
             panic!("Modifying existing peers is not yet supported. Remove and add again instead.");
         }
 
-        let next_index = self.next_index();
-        let device_key_pair = self
+        let private_key = self
             .key_pair
             .as_ref()
-            .expect("Private key must be set first");
+            .map(|(private_key, _)| private_key.clone())
+            .ok_or(())?;
+        let next_index = self.next_index();
 
         let tunn = Tunn::new(
-            device_key_pair.0.clone(),
+            private_key,
             pub_key,
             preshared_key,
             keepalive,
@@ -348,6 +350,7 @@ impl Device {
         }
 
         tracing::info!("Peer added");
+        Ok(())
     }
 
     pub fn new(name: &str, config: DeviceConfig) -> Result<Device, Error> {
