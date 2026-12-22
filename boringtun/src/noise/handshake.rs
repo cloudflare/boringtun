@@ -11,7 +11,7 @@ use aead::{Aead, Payload};
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::XChaCha20Poly1305;
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
@@ -263,6 +263,8 @@ struct HandshakeInitSentState {
     chaining_key: [u8; KEY_LEN],
     ephemeral_private: x25519::ReusableSecret,
     time_sent: Instant,
+    /// Random extra delay (0-333 ms) added to REKEY_TIMEOUT before this initiation is retried
+    retry_jitter: Duration,
 }
 
 impl std::fmt::Debug for HandshakeInitSentState {
@@ -273,6 +275,7 @@ impl std::fmt::Debug for HandshakeInitSentState {
             .field("chaining_key", &self.chaining_key)
             .field("ephemeral_private", &"<redacted>")
             .field("time_sent", &self.time_sent)
+            .field("retry_jitter", &self.retry_jitter)
             .finish()
     }
 }
@@ -438,9 +441,15 @@ impl Handshake {
         !matches!(self.state, HandshakeState::None | HandshakeState::Expired)
     }
 
-    pub(crate) fn timer(&self) -> Option<Instant> {
+    /// When the pending initiation was sent, and the random jitter to add to
+    /// REKEY_TIMEOUT before retrying it.
+    pub(crate) fn timer(&self) -> Option<(Instant, Duration)> {
         match self.state {
-            HandshakeState::InitSent(HandshakeInitSentState { time_sent, .. }) => Some(time_sent),
+            HandshakeState::InitSent(HandshakeInitSentState {
+                time_sent,
+                retry_jitter,
+                ..
+            }) => Some((time_sent, retry_jitter)),
             _ => None,
         }
     }
@@ -780,6 +789,7 @@ impl Handshake {
                 hash,
                 ephemeral_private,
                 time_sent: time_now,
+                retry_jitter: Duration::from_millis(u64::from(OsRng.next_u32() % 334)),
             }),
         );
 
