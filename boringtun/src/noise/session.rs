@@ -197,8 +197,8 @@ impl Session {
         // The WireGuard protocol pads the plaintext of transport data messages
         // with zeros to a multiple of 16 bytes. The receiver trims the padding
         // using the length field of the inner IP packet.
-        let aligned_len = (src.len() + super::DATA_PADDING_ALIGN - 1) / super::DATA_PADDING_ALIGN
-            * super::DATA_PADDING_ALIGN;
+        let aligned_len = src.len().div_ceil(super::DATA_PADDING_ALIGN) * super::DATA_PADDING_ALIGN;
+
         if dst.len() < aligned_len + super::DATA_OVERHEAD_SZ {
             panic!("The destination buffer is too small");
         }
