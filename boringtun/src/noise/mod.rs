@@ -83,6 +83,7 @@ const HANDSHAKE_INIT_SZ: usize = 148;
 const HANDSHAKE_RESP_SZ: usize = 92;
 const COOKIE_REPLY_SZ: usize = 64;
 const DATA_OVERHEAD_SZ: usize = 32;
+const DATA_PADDING_ALIGN: usize = 16;
 
 #[derive(Debug)]
 pub struct HandshakeInit<'a> {
@@ -246,7 +247,9 @@ impl Tunn {
     ///
     /// # Panics
     /// Panics if dst buffer is too small.
-    /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
+    /// Size of dst should be at least src.len() + 15 + 32 (to account for
+    /// padding to a multiple of 16 bytes and the data message overhead), and
+    /// no less than 148 bytes.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
         let current = self.current;
         if let Some(ref session) = self.sessions[current % N_SESSIONS] {
@@ -766,6 +769,36 @@ mod tests {
         update_timer_results_in_handshake(&mut my_tun)
     }
 
+    #[test]
+    fn data_packet_padding_to_16_bytes() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        let mut my_dst = [0u8; 1024];
+        let mut their_dst = [0u8; 1024];
+
+        let header =
+            etherparse::PacketBuilder::ipv4([192, 168, 1, 2], [192, 168, 1, 3], 5).udp(5678, 23);
+        let payload = [1, 2, 3, 4, 5];
+        let mut packet = Vec::with_capacity(header.size(payload.len()));
+        header.write(&mut packet, &payload).unwrap();
+        assert_eq!(packet.len(), 33);
+
+        let data = my_tun.encapsulate(&packet, &mut my_dst);
+        let sent = if let TunnResult::WriteToNetwork(sent) = data {
+            sent
+        } else {
+            unreachable!();
+        };
+        // 16-byte data header + 48-byte padded plaintext + 16-byte AEAD tag
+        assert_eq!(sent.len(), 16 + 48 + 16);
+
+        let data = their_tun.decapsulate(None, sent, &mut their_dst);
+        let recv = if let TunnResult::WriteToTunnelV4(recv, _addr) = data {
+            recv
+        } else {
+            unreachable!();
+        };
+        assert_eq!(&packet[..], recv);
+    }
     #[test]
     fn one_ip_packet() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
